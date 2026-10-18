@@ -1,0 +1,16 @@
+# Compiled files
+*.exe
+*.exe~
+*.test
+*.out
+
+# Coverage
+coverage.html
+
+# Editor files
+.vscode/
+.idea/
+
+# System files
+.DS_Store
+Thumbs.db
