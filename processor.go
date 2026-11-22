@@ -13,9 +13,7 @@ const (
 type Processor interface {
 	Process(scores EmotionScores) (EmotionResult, error)
 }
-
 type EmotionProcessor struct{}
-
 type namedScore struct {
 	name  string
 	value float64
@@ -23,13 +21,9 @@ type namedScore struct {
 
 func (s EmotionScores) entries() []namedScore {
 	return []namedScore{
-		{"Happy", s.Happy},
-		{"Sad", s.Sad},
-		{"Angry", s.Angry},
-		{"Neutral", s.Neutral},
-		{"Surprise", s.Surprise},
-		{"Fear", s.Fear},
-		{"Disgust", s.Disgust},
+		{"Happy", s.Happy}, {"Sad", s.Sad}, {"Angry", s.Angry},
+		{"Neutral", s.Neutral}, {"Surprise", s.Surprise},
+		{"Fear", s.Fear}, {"Disgust", s.Disgust},
 	}
 }
 
@@ -47,6 +41,7 @@ func (s EmotionScores) Validate() error {
 	return nil
 }
 
+// Process is the original Checkpoint 1 domain logic, unchanged.
 func (EmotionProcessor) Process(scores EmotionScores) (EmotionResult, error) {
 	if err := scores.Validate(); err != nil {
 		return EmotionResult{}, err

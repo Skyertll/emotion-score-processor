@@ -1,16 +1,7 @@
-# Compiled files
 *.exe
-*.exe~
 *.test
 *.out
-
-# Coverage
 coverage.html
-
-# Editor files
-.vscode/
 .idea/
-
-# System files
+.vscode/
 .DS_Store
-Thumbs.db

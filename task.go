@@ -4,8 +4,10 @@ type TaskStatus string
 
 const (
 	StatusPending    TaskStatus = "Pending"
+	StatusQueued     TaskStatus = "Queued"
 	StatusProcessing TaskStatus = "Processing"
 	StatusCompleted  TaskStatus = "Completed"
+	StatusFailed     TaskStatus = "Failed"
 )
 
 type EmotionScores struct {
@@ -31,4 +33,5 @@ type Task struct {
 	Input  EmotionScores
 	Status TaskStatus
 	Result *EmotionResult
+	Error  string // Nonempty only for asynchronously failed tasks.
 }

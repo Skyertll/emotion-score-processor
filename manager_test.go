@@ -5,9 +5,10 @@ import (
 	"testing"
 )
 
+// Existing CP1 synchronous behavior stays supported.
 func TestTaskLifecycle(t *testing.T) {
 	m := NewTaskManager(EmotionProcessor{})
-	input := EmotionScores{Happy: 0.65, Sad: 0.08, Angry: 0.04, Neutral: 0.20, Surprise: 0.03}
+	input := EmotionScores{Happy: .65, Sad: .08, Angry: .04, Neutral: .20, Surprise: .03}
 	id, err := m.CreateTask(input)
 	if err != nil {
 		t.Fatal(err)
@@ -22,10 +23,10 @@ func TestTaskLifecycle(t *testing.T) {
 	if before.Status != StatusPending || before.Result != nil {
 		t.Fatalf("incorrect pending task: %+v", before)
 	}
-	if _, err := m.GetResult(id); !errors.Is(err, ErrResultNotReady) {
+	if _, err = m.GetResult(id); !errors.Is(err, ErrResultNotReady) {
 		t.Fatalf("expected ErrResultNotReady, got %v", err)
 	}
-	if err := m.ProcessTask(id); err != nil {
+	if err = m.ProcessTask(id); err != nil {
 		t.Fatal(err)
 	}
 	after, err := m.GetTask(id)
@@ -37,26 +38,24 @@ func TestTaskLifecycle(t *testing.T) {
 	}
 	result, err := m.GetResult(id)
 	if err != nil || result.DominantEmotion != "Happy" {
-		t.Fatalf("unexpected result: %+v, err: %v", result, err)
+		t.Fatalf("unexpected result: %+v %v", result, err)
 	}
-	if err := m.ProcessTask(id); !errors.Is(err, ErrInvalidState) {
+	if err = m.ProcessTask(id); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("expected ErrInvalidState, got %v", err)
 	}
 }
-
 func TestInvalidTaskOperations(t *testing.T) {
 	m := NewTaskManager(EmotionProcessor{})
 	if _, err := m.CreateTask(EmotionScores{}); !errors.Is(err, ErrInvalidScoreSum) {
-		t.Fatalf("expected invalid sum, got %v", err)
+		t.Fatalf("invalid sum: %v", err)
 	}
 	if _, err := m.GetTask(999); !errors.Is(err, ErrTaskNotFound) {
-		t.Fatalf("expected task not found, got %v", err)
+		t.Fatalf("missing task: %v", err)
 	}
 	if err := m.ProcessTask(999); !errors.Is(err, ErrTaskNotFound) {
-		t.Fatalf("expected task not found, got %v", err)
+		t.Fatalf("missing task: %v", err)
 	}
 }
-
 func TestIndependentTasksAndCopies(t *testing.T) {
 	m := NewTaskManager(EmotionProcessor{})
 	a, err := m.CreateTask(EmotionScores{Happy: 1})
@@ -70,7 +69,7 @@ func TestIndependentTasksAndCopies(t *testing.T) {
 	if a == b {
 		t.Fatal("duplicate task IDs")
 	}
-	if err := m.ProcessTask(a); err != nil {
+	if err = m.ProcessTask(a); err != nil {
 		t.Fatal(err)
 	}
 	taskA, err := m.GetTask(a)
@@ -89,7 +88,7 @@ func TestIndependentTasksAndCopies(t *testing.T) {
 	if err != nil || unchanged.DominantEmotion != "Happy" {
 		t.Fatal("external mutation affected stored result")
 	}
-	if err := m.ProcessTask(b); err != nil {
+	if err = m.ProcessTask(b); err != nil {
 		t.Fatal(err)
 	}
 	resultB, err := m.GetResult(b)
