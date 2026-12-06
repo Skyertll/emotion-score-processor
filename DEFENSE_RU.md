@@ -1,115 +1,189 @@
-# Checkpoint 2 — объяснение для защиты
+# Checkpoint 3 — подробная подготовка к защите
 
-## 1. Что осталось от Checkpoint 1
+## 1. Что изменилось с CP1 и CP2
 
-Домен проекта тот же: `EmotionScores` содержит семь вероятностных оценок эмоций, `EmotionProcessor` проверяет диапазон и сумму, определяет максимальную оценку, разрыв с предпоследней по величине, долю ненейтрального состояния и флаг неоднозначности. Сохранены `CreateTask`, `GetTask`, `ProcessTask`, `GetResult`, отдельные ID и прежние проверки. Добавлена только инфраструктура конкурентности.
+Checkpoint 1: `CreateTask` проверяет семь значений эмоций, сохраняет задачу и `ProcessTask` синхронно вычисляет `EmotionResult` (dominant emotion, dominant score, confidence gap, non-neutral score, ambiguity).
 
-## 2. Какие новые компоненты
+Checkpoint 2: добавили `TaskManager` с `sync.RWMutex`, `chan int` фиксированной ёмкости и несколькими постоянными workers. `SubmitTask` отправляет ID без ожидания вычисления. `Shutdown` закрывает очередь и дожидается workers. Старые методы и тесты сохранены.
 
-В `TaskManager` есть `queue chan int`, `mu sync.RWMutex`, `workers sync.WaitGroup`, `started`, `stopped`. Очередь хранит ID, а не указатели на Task. Worker читает ID, под блокировкой берёт `Input` и переводит `Queued -> Processing`, освобождает блокировку и обрабатывает результат. Затем захватывает блокировку и записывает `Completed`/`Failed`.
+Checkpoint 3: добавили `net/http`, `context.Context` для **отменяемого ожидания результата** и дедлайн для нормального завершения HTTP-сервера и workers. Обработка по-прежнему осуществляется через тот же worker pool — HTTP-обработчики не вызывают `Processor.Process`.
 
-## 3. Почему именно worker pool, а не go process() на каждую задачу
+## 2. Полный путь запроса POST /tasks
 
-Создаются фиксированные 3 goroutine, каждая обслуживает много задач. Это ограничивает максимальную одновременно выполняемую обработку. Запускать goroutine для каждой задачи — не worker pool, поскольку количество goroutine может бесконтрольно увеличиваться.
+1. `http.Server` принимает подключение и направляет запрос в `HTTPAPI.tasks`.
+2. Проверяем, что метод POST. Ограничиваем тело одним МиБ (`http.MaxBytesReader`).
+3. `json.Decoder` читает JSON в `EmotionScores`. Включён `DisallowUnknownFields`, проверяется отсутствие второго JSON-объекта.
+4. `CreateAndSubmitAccepted(r.Context(), scores)` вызывает `Validate`: каждое число в [0,1], не NaN/Inf, сумма ~1.
+5. Под `m.mu.Lock()` проверяется отмена запроса, состояние пула и доступность буфера.
+6. Успешный `select { case m.queue <- id: ...; default: ... }` отправляет ID, создаёт запись `Task{StatusQueued}`, канал завершения `taskDone[id]`, увеличивает `nextID`.
+7. Метод возвращает `202 Accepted` и `Location: /tasks/{id}`, а HTTP-handler уже заканчивает работу.
+8. Worker получает ID из `range m.queue`, под mutex переводит задачу в Processing, копирует input, отпускает mutex.
+9. `EmotionProcessor.Process` вычисляет результат без блокировки общей map.
+10. Worker снова берёт mutex, сохраняет результат + статус Completed либо Failed + текст ошибки, закрывает `taskDone[id]`, отпускает mutex.
+11. Клиент может получить состояние через GET — порядок завершения задач не гарантируется.
 
-## 4. Что значит bounded queue и backpressure
+Важный нюанс: ID добавляется в очередь перед созданием записи в `tasks` внутри **одной критической секции**. Worker обязан взять тот же mutex до доступа к map и поэтому не может увидеть частично созданную запись. Если очередь заполнена, `503` возвращается без создания невидимой Pending-задачи.
 
-`make(chan int, 5)` — канал с буфером максимум 5 *ожидающих* ID. Если все 5 мест заняты, `SubmitTask` выбирает ветку `default` в `select` и немедленно возвращает `ErrQueueFull`. Задача остаётся `Pending` и позже может быть отправлена ещё раз. Это стратегия **reject** из спецификации.
+## 3. GET /tasks/{id} и таймаут
 
-Пример:
+Без query: `GetTask(id)` берёт `RLock`, создаёт копию `Task` и отдельную копию `Result`. Поэтому клиент не получает доступа к внутренней памяти.
+
+С `?wait_ms=2000`: создаётся `context.WithTimeout(r.Context(), 2*time.Second)`, затем вызывается `WaitTask(ctx, id)`.
+
+Важный код:
 
 ```go
 select {
-case m.queue <- id:
-    task.Status = StatusQueued
-    return nil
-default:
-    return ErrQueueFull
+case <-done: return m.GetTask(id)
+case <-ctx.Done(): return Task{}, ctx.Err()
 }
 ```
 
-## 5. Почему нет data race
+`done` закрывается только после записи Completed/Failed, то есть при получении сигнала результат согласован. При истечении срока WaitTask возвращает `context.DeadlineExceeded`, GET отвечает 504. При отмене ожидания WaitTask возвращает `context.Canceled`. Никакая новая goroutine для ожидания не создаётся, так что утечки от отменённых ожиданий нет.
 
-`sync.RWMutex` защищает map, счётчик ID, статусы, результаты и состояние pool. `Lock` используется при изменении, `RLock` — при чтении. Значения `Input` передаются локальной копией, а `GetTask` возвращает копию задачи и результата. `EmotionProcessor` не имеет изменяемого состояния и допускает параллельные вызовы.
+**Почему нельзя напрямую передать `r.Context()` в долгую фоновую обработку?** Запрос POST может завершиться сразу после принятия ID, и его контекст отменится. Тогда выполнение уже принятой задачи ошибочно прервётся. Здесь HTTP context контролирует **admission / wait**, а не `EmotionProcessor.Process`.
 
-Нельзя одновременно безопасно писать в обычную `map`, даже если goroutine меняют разные ключи. Кроме того, защита `map` без защиты полей `*Task` была бы недостаточна.
+## 4. Shutdown — порядок операций
 
-## 6. Почему не держим mutex во время Process
+Сигналы Ctrl+C, SIGTERM обрабатывает `signal.NotifyContext` в `main.go`.
 
-Вычисление может быть долгим. Если держать mutex, все другие workers и `GetTask` будут вынуждены ждать, и конкурентная обработка потеряет смысл. Поэтому lock держится только для коротких переходов состояния и записи результата.
+`Application.Shutdown(ctx)`:
 
-## 7. Защита от двойной обработки
+1. `Manager.BeginShutdown()` под одним mutex со SubmitTask запрещает приём новых задач и закрывает очередь ровно один раз.
+2. `Server.Shutdown(ctx)` мягко останавливает HTTP-сервер: закрывает слушатель, ждёт обычных активных HTTP-запросов.
+3. `Manager.WaitShutdown(ctx)` ждёт закрытия `workersDone`, за которым стоит один `sync.WaitGroup` всех workers.
+4. Время на операции ограничено **одним** 10-секундным timeout из `main.go`.
+5. Когда deadline истёк, возвращается ошибка, main пишет её в лог и выходит с кодом 1. **Нельзя утверждать, что все задачи завершились после deadline**.
 
-`SubmitTask` проверяет, что задача `Pending`, а потом **в той же критической секции** помещает ID в канал и устанавливает `Queued`. Второй Submit уже увидит другое состояние и вернёт `ErrInvalidState`. `ProcessTask` также проверяет `Pending`, поэтому не может параллельно начать обработку задачи, которая уже отправлена в пул.
+Почему workers не теряют задания при обычной остановке? Закрытие buffered channel не выбрасывает накопленные ID; worker дочитывают буфер до конца. Новый SubmitTask и BeginShutdown используют одну блокировку, что исключает `send on closed channel`.
 
-## 8. Почему безопасно закрываем очередь
+Почему не ждать под mutex? Workers должны взять mutex, чтобы записать результаты. Если shutdown удержит lock при Wait(), произойдёт deadlock.
 
-Наивный `close(queue)` параллельно с `queue <- id` привёл бы к panic `send on closed channel`. Здесь и `SubmitTask`, и `Shutdown` используют **один mutex**. Закрытие никогда не пересекается с отправкой. `Shutdown` устанавливает `stopped`, закрывает очередь один раз, снимает блокировку и вызывает `Wait()`. Уже принятые ID остаются в канале, и `range` у workers дочитывает их до конца.
+## 5. Какими инструментами мы пользуемся и почему
 
-Если бы `Wait()` выполнялся под mutex, workers не могли бы записать результат, что вызвало бы deadlock.
+- **`net/http`**: минимальный HTTP API без сторонних фреймворков.
+- **`context.Context`**: сигнал отмены, который распространяется в WaitTask, и дедлайн у HTTP-запроса и Shutdown.
+- **`context.WithTimeout`**: конкретные ограничения ожидания `?wait_ms` и времени завершения программы.
+- **`chan int`**: ограниченная FIFO-очередь ID задач, используется workers; создаётся один раз.
+- **`sync.RWMutex`**: защищает map, счётчик ID, статусы и результаты, состояние очереди и pool.
+- **`sync.WaitGroup`**: фиксирует число workers; ждать прекращения работы можно через `workersDone` и `ctx`.
+- **`select/default`**: не блокировать HTTP при полной очереди — ответ 503.
+- **`errors.Is`**: стабильные проверки причин ошибок для выбора HTTP-кодов.
+- **`httptest`**: проверка HTTP без запуска постоянного сетевого сервера.
 
-## 9. Что означает завершение в разном порядке
+## 6. Соответствие требованиям спецификации
 
-Worker 2 может завершить Task 2 раньше, чем Worker 1 завершит Task 1. Результат привязывается к ID конкретной задачи, поэтому порядок не влияет на корректность. Тесты сравнивают значения по ID, а не очередность вывода.
+| Требование | Реализация | Тест |
+|---|---|---|
+| Сохранение CP1/CP2 | `processor.go`, `manager.go`, старые методы | Старые `*_test.go` |
+| POST /tasks JSON + validation | `HTTPAPI.tasks` | `TestHTTPCreateGetAndStatusCodes` |
+| Создание ID и асинхронный submit | `CreateAndSubmitAccepted` | `TestHTTPCreateGetAndStatusCodes` |
+| GET /tasks/{id} + результат | `HTTPAPI.taskByID` | `TestHTTPCreateGetAndStatusCodes` |
+| Ошибки и malformed JSON | strict decoder, `apiFail` | `TestHTTPCreateGetAndStatusCodes` |
+| Queue full | `select/default`, HTTP 503 | `TestHTTPFullQueueAndNoOrphans` |
+| Конкурентные HTTP-запросы | `RWMutex`, bounded queue | `TestHTTPConcurrentRequests` |
+| Context cancellation | `WaitTask(ctx,id)` | `TestWaitTaskCanceledAndTimeoutBackgroundUnchanged` |
+| Deadline | `WithTimeout` GET wait, shutdown | тот же + `TestAppGracefulShutdownAndTimeout` |
+| Cancellation without loss | HTTP ctx stops waiting, not worker | `TestWaitTaskCanceledAndTimeoutBackgroundUnchanged` |
+| Graceful shutdown | `BeginShutdown`, `Server.Shutdown`, `WaitShutdown` | `TestAppGracefulShutdownAndTimeout` |
+| Reject after shutdown | `stopped`, HTTP 503 | `TestHTTPCreateGetAndStatusCodes` |
+| Race detector | one RWMutex + channel handoff | `go test -race ./...` |
 
-## 10. Как доказали, что задачи реально выполняются одновременно
+## 7. Возможные вопросы преподавателя — ответы по-английски
 
-В `TestActualConcurrentProcessingAndQueueFull` специальный процессор посылает сигнал в `entered` и блокируется на `release`. Тест получает **два сигнала до освобождения процессора** — значит два workers действительно вошли в Process одновременно. Затем один ID занимает буфер из 1 места, ещё один Submit получает `ErrQueueFull`, после `close(release)` проверяется результат каждой принятой задачи. Нет зависимости от `Sleep` или порядка планирования.
+**Q: How does POST /tasks work?**
 
-## 11. Что проверяет go test -race
+A: The HTTP handler decodes and validates JSON, atomically creates and submits a task ID to the bounded queue, and returns HTTP 202. A background worker performs the emotion calculation. The handler does not process the task itself.
 
-Race detector обнаруживает несовместимые конкурентные обращения к одной памяти без правильной синхронизации. Но даже если гонок нет, остаются возможны логические проблемы: deadlock, потеря задач, double close, неверные статусы. Поэтому тесты отдельно проверяют shutdown, очередь, результаты, дубликаты и синхронизацию.
+**Q: How is GET different from POST?**
 
-## 12. Возможные вопросы преподавателя
+A: GET returns a safe snapshot of the current task state and its result, if available. It can optionally wait using a context timeout. POST only accepts a task for asynchronous processing.
 
-**Q: Why channels?** — Workers wait for task IDs in a shared, bounded queue. A buffered channel makes producer/consumer coordination simple.
+**Q: What is context.Context?**
 
-**Q: Why RWMutex?** — Many goroutines can read task snapshots concurrently, but writes to the map and task states must be exclusive.
+A: Context carries cancellation signals and deadlines across function calls. It lets an operation stop waiting when the caller cancels it or a timeout expires.
 
-**Q: Why WaitGroup?** — Shutdown needs to know when every long-lived worker has exited after draining the channel.
+**Q: Where is context used in your project?**
 
-**Q: What happens when the queue is full?** — Submit returns `ErrQueueFull` immediately and leaves the task Pending.
+A: POST checks the request context before admitting work. GET with wait_ms uses context.WithTimeout and WaitTask. Application.Shutdown also receives a context with a ten-second deadline.
 
-**Q: What happens when Shutdown is called twice?** — The second call does not close the channel again; it only waits for already-running workers.
+**Q: Does canceling a GET stop the worker?**
 
-**Q: What happens if Submit and Shutdown run together?** — They acquire the same mutex. Either Submit is accepted before close and will finish, or it sees `stopped` and is rejected.
+A: No. It only stops waiting for the result. The task continues in the worker pool. This prevents an HTTP request from accidentally canceling accepted background work.
 
-**Q: Why no Mutex while processing?** — It would serialize all worker computation and prevent timely `GetTask` calls.
+**Q: What happens when a task is not done before wait_ms?**
 
-**Q: What is a critical section?** — A piece of code that accesses shared mutable state and must not overlap with another incompatible operation.
+A: WaitTask returns context.DeadlineExceeded and the API returns HTTP 504. The task remains in its actual queued or processing state.
 
-**Q: Why not one goroutine per task?** — That can create unbounded concurrency, violating the pool requirement.
+**Q: Why is it incorrect to return HTTP 200 only after processing in POST?**
 
-**Q: What if the processor fails?** — The asynchronous task becomes Failed, keeps an error message and has no successful result. Normal errors are returned/stored, not panics.
+A: The spec requires asynchronous processing. POST must acknowledge the accepted task promptly and return its ID, not wait for the worker to finish.
 
-## 13. Короткий текст защиты (~2 минуты, английский)
+**Q: Why are you using HTTP 202?**
 
-> My project is Emotion Score Processor. It keeps the domain logic from Checkpoint 1: the application validates seven emotion scores and calculates the dominant emotion, confidence gap and ambiguity flag.
+A: 202 Accepted means that the request was accepted for processing but the background result may not be ready yet.
+
+**Q: How do you handle a full queue?**
+
+A: A non-blocking select rejects new submissions with ErrQueueFull and HTTP 503. This is backpressure. It avoids unbounded memory or unlimited goroutines.
+
+**Q: Why is the server concurrency-safe?**
+
+A: Multiple HTTP handlers and worker goroutines access the manager. All mutable task data and pool state are protected by RWMutex. Workers release the mutex during calculations, and GetTask returns copies.
+
+**Q: How do you avoid send on closed channel?**
+
+A: Both task admission and shutdown hold the same mutex while sending or closing. A submission is either accepted before the close or rejected after the stopped flag is set.
+
+**Q: How does graceful shutdown work?**
+
+A: First we stop accepting new work. Then http.Server.Shutdown waits for HTTP requests. Workers drain buffered tasks, and WaitShutdown waits for them. We use one context deadline to avoid waiting forever.
+
+**Q: What happens if the shutdown timeout expires?**
+
+A: The application reports the timeout. Accepted tasks might still be running and are not guaranteed to finish before the process exits. We do not claim a successful graceful shutdown.
+
+**Q: Why do you use WaitGroup and a done channel?**
+
+A: WaitGroup tracks when the fixed worker goroutines exit. A single done channel closes after WaitGroup reaches zero, allowing context-aware waiting without leaking a goroutine per shutdown call.
+
+**Q: What if you remove the mutex around admission and close?**
+
+A: SubmitTask and Shutdown could race. A sender might attempt to send into a closed channel, causing a panic. Task state transitions might also become inconsistent.
+
+**Q: What if you use the HTTP context for the background worker?**
+
+A: The request context is canceled when the request finishes. A successfully queued task might then be canceled unexpectedly, violating the asynchronous processing contract.
+
+**Q: What would you improve later?**
+
+A: I could add persistent storage, authentication, metrics, per-task cancellation with a separate task context, and more detailed application observability.
+
+## 8. Короткий скрипт защиты на английском (~2 минуты)
+
+> My project is Emotion Score Processor. Checkpoint 1 implemented synchronous emotion score analysis, and Checkpoint 2 added a bounded queue and a reusable worker pool. Checkpoint 3 integrates the same application with an HTTP API using the Go standard library.
 >
-> In Checkpoint 2, I added concurrent processing using a worker pool. The demo starts three workers and a bounded channel queue with capacity five. I submit existing task IDs using SubmitTask. The call returns as soon as the ID is accepted into the queue; it does not wait for processing.
+> POST /tasks accepts JSON with seven emotion scores. The handler validates the input, creates and enqueues a task atomically, and immediately returns HTTP 202 with the task ID. The handler does not calculate emotions itself. Our existing workers receive IDs from a bounded channel, compute results, and save the final state in the manager.
 >
-> Each worker repeatedly receives an ID, changes the task from Queued to Processing, runs the original emotion processor, and stores the result in the correct task. The tasks are stored in a map protected by an RWMutex. I release the lock before the actual calculation so several workers can process different tasks in parallel.
+> GET /tasks/{id} returns a snapshot of the current state and result. I also added an optional wait_ms parameter. It uses context.WithTimeout to wait for the task to finish, and returns a timeout error if necessary. If the client cancels the request, it stops waiting but the already accepted background task continues.
 >
-> If the queue is full, SubmitTask returns ErrQueueFull without changing the task from Pending. Re-submitting a Queued or Completed task is rejected.
+> The shared task map and state transitions are protected by sync.RWMutex. Processing runs outside the critical section. When the queue is full, POST returns 503 instead of creating unlimited work.
 >
-> Shutdown stops new submissions, closes the task channel, and uses a WaitGroup to wait until every accepted task has been processed. Submitting and closing use the same mutex, so a send-on-closed-channel panic cannot happen.
->
-> I added tests for real overlapping processing, correct results, full queues, duplicate submissions, concurrent access, and shutdown. The tests also pass with the Go race detector.
+> For graceful shutdown, the application first stops admitting new tasks, then gracefully shuts down the HTTP server, and waits for the workers to finish buffered tasks. A ten-second context deadline prevents infinite waiting. All previous checkpoint tests still pass, and I added HTTP, cancellation, timeout and shutdown tests, including the Go race detector.
 
-## 14. Команды для проверки и сдачи
+## 9. Как показать код на защите
 
-```powershell
-go run .
-gofmt -l .
-go vet ./...
-go test ./...
-go test -race ./...
+1. `main.go`: создание пула, сервер, сигнал, 10-секундный timeout.
+2. `http.go`: POST, GET, ошибки 400/404/503/504.
+3. `manager.go`: `CreateAndSubmitAccepted`, `WaitTask`, `BeginShutdown`, `WaitShutdown`.
+4. `application.go`: порядок завершения.
+5. `http_test.go`: доказательства корректности, отсутствие race, полный буфер, cancellation.
 
-git add .
-git commit -m "Implement concurrent worker pool for checkpoint 2"
-git push origin main
-git tag checkpoint-2
-git push origin checkpoint-2
-```
+Команды: `go run .`, `go test ./...`, `go test -race ./...`, `go vet ./...`.
 
-Все команды Git выполняй **в существующей папке репозитория**, чтобы сохранить историю CP1. Не удаляй `.git`.
+### Честные ограничения
+
+- In-memory хранилище теряется при завершении процесса — база данных не требуется.
+- Контекст отменяет **ожидание**, а не выполняющуюся CPU-bound обработку эмоций: этого достаточно для требования о meaningful cancellation одной операции.
+- Если процессор никогда не вернёт управление, Shutdown завершится по deadline с ошибкой; после выхода процесса работа может быть потеряна.
+- При чрезвычайной загрузке очередь отклоняет запросы (503), не создавая скрытых Pending задач.

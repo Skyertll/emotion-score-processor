@@ -11,13 +11,13 @@ const (
 )
 
 type EmotionScores struct {
-	Happy    float64
-	Sad      float64
-	Angry    float64
-	Neutral  float64
-	Surprise float64
-	Fear     float64
-	Disgust  float64
+	Happy    float64 `json:"happy"`
+	Sad      float64 `json:"sad"`
+	Angry    float64 `json:"angry"`
+	Neutral  float64 `json:"neutral"`
+	Surprise float64 `json:"surprise"`
+	Fear     float64 `json:"fear"`
+	Disgust  float64 `json:"disgust"`
 }
 
 type EmotionResult struct {

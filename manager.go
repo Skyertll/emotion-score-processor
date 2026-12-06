@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"sync"
 )
@@ -15,14 +16,16 @@ type TaskManager struct {
 	nextID    int
 	processor Processor
 
-	queue   chan int
-	started bool
-	stopped bool
-	workers sync.WaitGroup
+	queue       chan int
+	started     bool
+	stopped     bool
+	workers     sync.WaitGroup
+	workersDone chan struct{}
+	taskDone    map[int]chan struct{}
 }
 
 func NewTaskManager(processor Processor) *TaskManager {
-	return &TaskManager{tasks: make(map[int]*Task), nextID: 1, processor: processor}
+	return &TaskManager{tasks: make(map[int]*Task), nextID: 1, processor: processor, taskDone: make(map[int]chan struct{})}
 }
 
 func (m *TaskManager) CreateTask(input EmotionScores) (int, error) {
@@ -34,6 +37,7 @@ func (m *TaskManager) CreateTask(input EmotionScores) (int, error) {
 	id := m.nextID
 	m.nextID++
 	m.tasks[id] = &Task{ID: id, Input: input, Status: StatusPending}
+	m.taskDone[id] = make(chan struct{})
 	return id, nil
 }
 
@@ -93,6 +97,7 @@ func (m *TaskManager) ProcessTask(id int) error {
 	}
 	task.Result = &result
 	task.Status = StatusCompleted
+	close(m.taskDone[id])
 	return nil
 }
 
@@ -113,9 +118,11 @@ func (m *TaskManager) StartWorkers(n, capacity int) error {
 	m.queue = make(chan int, capacity)
 	m.started = true
 	m.workers.Add(n)
+	m.workersDone = make(chan struct{})
 	for i := 0; i < n; i++ {
 		go m.worker()
 	}
+	go func() { m.workers.Wait(); close(m.workersDone) }()
 	return nil
 }
 
@@ -176,6 +183,7 @@ func (m *TaskManager) worker() {
 			task.Result = &result
 			task.Status = StatusCompleted
 		}
+		close(m.taskDone[id])
 		m.mu.Unlock()
 	}
 }
@@ -184,6 +192,13 @@ func (m *TaskManager) worker() {
 // SubmitTask, then waits OUTSIDE the lock for workers to drain accepted jobs.
 // Concurrent calls to Shutdown may each wait, safely, for the same workers.
 func (m *TaskManager) Shutdown() {
+	m.BeginShutdown()
+	m.workers.Wait()
+}
+
+// BeginShutdown atomically refuses new submissions and closes the queue once.
+// Accepted IDs remain buffered and workers drain them before exiting.
+func (m *TaskManager) BeginShutdown() {
 	m.mu.Lock()
 	if !m.stopped {
 		m.stopped = true
@@ -192,5 +207,73 @@ func (m *TaskManager) Shutdown() {
 		}
 	}
 	m.mu.Unlock()
-	m.workers.Wait()
+}
+
+// WaitShutdown is bounded by ctx; workers still drain in the background if it expires.
+func (m *TaskManager) WaitShutdown(ctx context.Context) error {
+	m.mu.RLock()
+	done := m.workersDone
+	m.mu.RUnlock()
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *TaskManager) ShutdownContext(ctx context.Context) error {
+	m.BeginShutdown()
+	return m.WaitShutdown(ctx)
+}
+
+// WaitTask is a genuinely cancelable operation: canceling the waiter does NOT
+// cancel a task that has already been accepted for background processing.
+func (m *TaskManager) WaitTask(ctx context.Context, id int) (Task, error) {
+	m.mu.RLock()
+	done, ok := m.taskDone[id]
+	m.mu.RUnlock()
+	if !ok {
+		return Task{}, fmt.Errorf("%w: id %d", ErrTaskNotFound, id)
+	}
+	select {
+	case <-done:
+		return m.GetTask(id)
+	case <-ctx.Done():
+		return Task{}, ctx.Err()
+	}
+}
+
+// CreateAndSubmitAccepted is atomic: an HTTP request rejected by a full queue
+// leaves no invisible Pending task. The request context affects admission only.
+// Once accepted, background processing is independent of the HTTP request.
+func (m *TaskManager) CreateAndSubmitAccepted(ctx context.Context, input EmotionScores) (Task, error) {
+	if err := input.Validate(); err != nil {
+		return Task{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return Task{}, err
+	}
+	if m.stopped {
+		return Task{}, ErrPoolStopped
+	}
+	if !m.started {
+		return Task{}, ErrPoolNotStarted
+	}
+	id := m.nextID
+	select {
+	case m.queue <- id:
+		m.nextID++
+		task := &Task{ID: id, Input: input, Status: StatusQueued}
+		m.tasks[id] = task
+		m.taskDone[id] = make(chan struct{})
+		return *task, nil
+	default:
+		return Task{}, ErrQueueFull
+	}
 }

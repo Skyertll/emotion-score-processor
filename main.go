@@ -1,40 +1,52 @@
 package main
 
-import "fmt"
+import (
+	"context"
+	"errors"
+	"flag"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+)
 
 func main() {
+	addr := flag.String("addr", ":8080", "HTTP listen address")
+	workers := flag.Int("workers", 3, "worker goroutines (>=2)")
+	capacity := flag.Int("queue", 5, "bounded queue capacity (>=1)")
+	flag.Parse()
 	manager := NewTaskManager(EmotionProcessor{})
-	if err := manager.StartWorkers(3, 5); err != nil {
-		panic(err)
+	if err := manager.StartWorkers(*workers, *capacity); err != nil {
+		log.Fatal(err)
 	}
-	inputs := []EmotionScores{
-		{Happy: 0.65, Sad: 0.08, Angry: 0.04, Neutral: 0.20, Surprise: 0.03},
-		{Happy: 0.05, Sad: 0.55, Angry: 0.10, Neutral: 0.20, Surprise: 0.10},
-		{Happy: 0.40, Sad: 0.05, Angry: 0.05, Neutral: 0.40, Surprise: 0.10},
-	}
-	var ids []int
-	for _, input := range inputs {
-		id, err := manager.CreateAndSubmit(input)
+	app := NewApplication(manager, *addr)
+	interrupted, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	serverErrors := make(chan error, 1)
+	go func() {
+		err := app.Server.ListenAndServe()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErrors <- err
+			return
+		}
+		serverErrors <- nil
+	}()
+	log.Printf("Emotion Score Processor listening on %s (workers=%d, queue=%d)", *addr, *workers, *capacity)
+	select {
+	case <-interrupted.Done():
+		log.Print("shutdown signal received")
+	case err := <-serverErrors:
 		if err != nil {
-			fmt.Println("Submit error:", err)
-			continue
+			log.Printf("HTTP server stopped: %v", err)
 		}
-		ids = append(ids, id)
-		fmt.Printf("Task %d accepted for asynchronous processing\n", id)
 	}
-	manager.Shutdown() // finishes ALL accepted tasks before returning
-	for _, id := range ids {
-		task, err := manager.GetTask(id)
-		if err != nil {
-			fmt.Println("Get error:", err)
-			continue
-		}
-		if task.Result == nil {
-			fmt.Printf("Task %d: %s (%s)\n", id, task.Status, task.Error)
-			continue
-		}
-		fmt.Printf("Task %d: %s | Dominant: %s | Score: %.2f | Gap: %.2f | Non-neutral: %.2f | Ambiguous: %t\n",
-			task.ID, task.Status, task.Result.DominantEmotion, task.Result.DominantScore,
-			task.Result.ConfidenceGap, task.Result.NonNeutralScore, task.Result.IsAmbiguous)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := app.Shutdown(ctx); err != nil {
+		log.Printf("shutdown incomplete: %v", err)
+		os.Exit(1)
 	}
+	log.Print("HTTP server and worker pool stopped")
 }
